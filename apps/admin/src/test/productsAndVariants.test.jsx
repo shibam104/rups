@@ -190,7 +190,8 @@ describe('Products & Variants management (Phase 5C)', () => {
     fireEvent.change(within(dialog).getByLabelText(/description/i), {
       target: { value: 'Glossy nourishing lip oil' },
     });
-    fireEvent.change(within(dialog).getByLabelText(/^category$/i), { target: { value: 'c1' } });
+    fireEvent.focus(within(dialog).getByRole('combobox', { name: /category/i }));
+    fireEvent.click(await within(dialog).findByRole('option', { name: /lips/i }));
     fireEvent.change(within(dialog).getByLabelText(/^brand$/i), { target: { value: 'b1' } });
     fireEvent.change(within(dialog).getByLabelText(/^sku/i), { target: { value: 'oil-01' } });
     fireEvent.change(within(dialog).getByLabelText(/selling price \(inr\)/i), {
