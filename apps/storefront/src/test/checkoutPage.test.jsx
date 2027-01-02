@@ -105,22 +105,40 @@ function renderAt(path, { autoRestore = false, cartInitialMode = 'guest' } = {})
   };
 }
 
-describe('CheckoutPage — guest, authenticated, idempotency, Pay at Store & Razorpay (Milestone 4E)', () => {
+describe('CheckoutPage — sign-in required, authenticated, idempotency, Pay at Store & Razorpay (Milestone 4E)', () => {
   afterEach(() => {
+    setAccessToken(null);
     vi.restoreAllMocks();
   });
 
-  it('validates guest contact, creates PAY_AT_STORE pickup order without Razorpay, persists token in sessionStorage, clears guest cart after persistence, and omits URL token', async () => {
-    saveGuestCart([{ variantId: V1, quantity: 2 }]);
-    vi.spyOn(cartService, 'hydrateGuestCartItems').mockResolvedValue(makeHydratedCart());
-    const rzpSpy = vi.spyOn(razorpaySdk, 'openRazorpayCheckout');
-    const orderSpy = vi.spyOn(checkoutService, 'createOrder').mockResolvedValueOnce({
-      data: { order: makeOrder(), guestAccessToken: GUEST_TOKEN },
+  function mockAuthenticatedCustomer() {
+    vi.spyOn(authService, 'refreshCustomerSession').mockImplementationOnce(async () => {
+      setAccessToken('auth-jwt');
+      return { status: 'authenticated', accessToken: 'auth-jwt', user: CUSTOMER, error: null };
     });
-    vi.spyOn(checkoutService, 'getGuestOrder').mockResolvedValue({ data: makeOrder() });
+    return vi
+      .spyOn(cartService, 'fetchServerCart')
+      .mockResolvedValue({ data: makeHydratedCart() });
+  }
 
+  it('redirects unauthenticated /checkout to /login', async () => {
     const { router } = renderAt('/checkout');
+    expect(await screen.findByRole('heading', { level: 1, name: /sign in/i })).toBeInTheDocument();
+    expect(router.state.location.pathname).toBe('/login');
+  });
+
+  it('creates authenticated PAY_AT_STORE pickup order without Razorpay and clears idempotency storage', async () => {
+    mockAuthenticatedCustomer();
+    const rzpSpy = vi.spyOn(razorpaySdk, 'openRazorpayCheckout');
+    const authOrder = makeOrder({ isGuestOrder: false });
+    const orderSpy = vi.spyOn(checkoutService, 'createOrder').mockResolvedValueOnce({
+      data: { order: authOrder },
+    });
+    vi.spyOn(checkoutService, 'getMyOrder').mockResolvedValue({ data: authOrder });
+
+    const { router } = renderAt('/checkout', { autoRestore: true });
     expect(await screen.findByRole('heading', { level: 1, name: /pickup checkout/i })).toBeInTheDocument();
+    expect(await screen.findByText('asha@example.com')).toBeInTheDocument();
 
     // Pickup-only UI: no shipping address input, delivery options, or tender selector
     expect(screen.queryByLabelText(/shipping address/i)).not.toBeInTheDocument();
@@ -132,48 +150,36 @@ describe('CheckoutPage — guest, authenticated, idempotency, Pay at Store & Raz
     expect(screen.getByText(/Tax & final payable total/i)).toBeInTheDocument();
     expect(screen.queryByText(/Estimated total/i)).not.toBeInTheDocument();
 
-    // Empty guest form shows validation errors
-    fireEvent.click(screen.getByRole('button', { name: /place pickup order/i }));
-    expect(screen.getByText(/full name is required/i)).toBeInTheDocument();
-    expect(screen.getByText(/email is required/i)).toBeInTheDocument();
-    expect(screen.getByText(/phone number is required/i)).toBeInTheDocument();
-    expect(orderSpy).not.toHaveBeenCalled();
-
-    fireEvent.change(screen.getByLabelText(/full name/i), { target: { value: 'Asha Verma' } });
-    fireEvent.change(screen.getByLabelText(/email/i), { target: { value: 'asha@example.com' } });
-    fireEvent.change(screen.getByLabelText(/phone number/i), { target: { value: '+919876543210' } });
     fireEvent.change(screen.getByLabelText(/pickup notes/i), { target: { value: 'Evening pickup' } });
-
     fireEvent.click(screen.getByRole('button', { name: /place pickup order/i }));
 
     await waitFor(() =>
-      expect(router.state.location.pathname).toBe('/orders/ORD-20261230-0001')
+      expect(router.state.location.pathname).toBe(`/orders/${authOrder.id}`)
     );
-    expect(router.state.location.search).toBe(''); // token MUST NEVER be in URL
-    expect(getGuestOrderToken('ORD-20261230-0001')).toBe(GUEST_TOKEN);
-    expect(window.localStorage.getItem('cosmetics_guest_cart_v1')).toBeNull();
-    expect(loadGuestCart()).toEqual([]);
     expect(window.sessionStorage.getItem(CHECKOUT_IDEMPOTENCY_STORAGE_KEY)).toBeNull();
     expect(rzpSpy).not.toHaveBeenCalled();
 
     expect(orderSpy).toHaveBeenCalledWith(
       expect.objectContaining({
-        isAuthenticated: false,
+        isAuthenticated: true,
         paymentMethod: 'PAY_AT_STORE',
         pickupNotes: 'Evening pickup',
-        items: expect.arrayContaining([expect.objectContaining({ variantId: V1, quantity: 2 })]),
-        guest: { name: 'Asha Verma', email: 'asha@example.com', phone: '+919876543210' },
         idempotencyKey: expect.any(String),
       })
     );
+    expect(orderSpy.mock.calls[0][0].items).toBeUndefined();
     expect(await screen.findByText(/Order confirmed — Pay at Store/i)).toBeInTheDocument();
   });
 
-  it('reuses idempotency key on identical retry, rotates key after payload change, preserves guest cart on failure, and blocks duplicate clicks', async () => {
-    saveGuestCart([{ variantId: V1, quantity: 2 }]);
-    vi.spyOn(cartService, 'hydrateGuestCartItems').mockResolvedValue(makeHydratedCart());
+  it('reuses idempotency key on identical retry, rotates key after payload change, and blocks duplicate clicks', async () => {
+    mockAuthenticatedCustomer();
 
     let rejectFirst;
+    const authPending = makeOrder({
+      isGuestOrder: false,
+      paymentMethod: 'RAZORPAY',
+      orderStatus: 'PENDING_PAYMENT',
+    });
     const orderSpy = vi
       .spyOn(checkoutService, 'createOrder')
       .mockImplementationOnce(
@@ -183,19 +189,17 @@ describe('CheckoutPage — guest, authenticated, idempotency, Pay at Store & Raz
           })
       )
       .mockRejectedValueOnce(new ApiError('Network down', { code: 'NETWORK_ERROR', isNetworkError: true }))
-      .mockResolvedValueOnce({ data: { order: makeOrder({ paymentMethod: 'RAZORPAY', orderStatus: 'PENDING_PAYMENT' }), guestAccessToken: GUEST_TOKEN } });
+      .mockResolvedValueOnce({ data: { order: authPending } });
     vi.spyOn(checkoutService, 'createRazorpayPaymentOrder').mockRejectedValueOnce(
       new ApiError('Ambiguous', { status: 503, code: 'PAYMENT_INITIATION_AMBIGUOUS' })
     );
-    vi.spyOn(checkoutService, 'getGuestOrder').mockResolvedValue({
-      data: makeOrder({ paymentMethod: 'RAZORPAY', orderStatus: 'PENDING_PAYMENT', needsManualReview: true }),
+    vi.spyOn(checkoutService, 'getMyOrder').mockResolvedValue({
+      data: { ...authPending, needsManualReview: true },
     });
 
-    const { router } = renderAt('/checkout');
+    const { router } = renderAt('/checkout', { autoRestore: true });
     await screen.findByRole('heading', { level: 1, name: /pickup checkout/i });
-    fireEvent.change(screen.getByLabelText(/full name/i), { target: { value: 'Asha Verma' } });
-    fireEvent.change(screen.getByLabelText(/email/i), { target: { value: 'asha@example.com' } });
-    fireEvent.change(screen.getByLabelText(/phone number/i), { target: { value: '+919876543210' } });
+    await screen.findByText('asha@example.com');
 
     const submitBtn = screen.getByRole('button', { name: /place pickup order/i });
     fireEvent.click(submitBtn);
@@ -207,8 +211,6 @@ describe('CheckoutPage — guest, authenticated, idempotency, Pay at Store & Raz
       rejectFirst(new ApiError('Network timeout', { code: 'NETWORK_ERROR', isNetworkError: true }));
     });
     expect(await screen.findByRole('alert')).toHaveTextContent(/network error/i);
-    // Guest cart MUST be preserved after failed creation
-    expect(loadGuestCart()).toEqual([{ variantId: V1, quantity: 2 }]);
 
     // Identical retry reuses EXACT same Idempotency-Key
     fireEvent.click(screen.getByRole('button', { name: /place pickup order/i }));
@@ -223,7 +225,7 @@ describe('CheckoutPage — guest, authenticated, idempotency, Pay at Store & Raz
 
     // Ambiguous initiation navigates to confirmation page and does NOT auto-retry
     await waitFor(() =>
-      expect(router.state.location.pathname).toBe('/orders/ORD-20261230-0001')
+      expect(router.state.location.pathname).toBe(`/orders/${authPending.id}`)
     );
     expect(screen.queryByRole('button', { name: /complete online payment/i })).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: /retry online payment/i })).not.toBeInTheDocument();
@@ -317,21 +319,24 @@ describe('CheckoutPage — guest, authenticated, idempotency, Pay at Store & Raz
     expect(screen.queryByText(/Online payment confirmed/i)).not.toBeInTheDocument();
   });
 
-  it('passes guest token in request body for Razorpay initiation/verification and handles modal dismissal without marking paid or failed', async () => {
-    saveGuestCart([{ variantId: V1, quantity: 1 }]);
-    vi.spyOn(cartService, 'hydrateGuestCartItems').mockResolvedValue(makeHydratedCart());
-    const pendingOrder = makeOrder({ paymentMethod: 'RAZORPAY', orderStatus: 'PENDING_PAYMENT' });
+  it('handles Razorpay modal dismissal without marking paid or failed and keeps guest verify token in body', async () => {
+    mockAuthenticatedCustomer();
+    const pendingOrder = makeOrder({
+      isGuestOrder: false,
+      paymentMethod: 'RAZORPAY',
+      orderStatus: 'PENDING_PAYMENT',
+    });
     vi.spyOn(checkoutService, 'createOrder').mockResolvedValueOnce({
-      data: { order: pendingOrder, guestAccessToken: GUEST_TOKEN },
+      data: { order: pendingOrder },
     });
     const rzpCreateSpy = vi.spyOn(checkoutService, 'createRazorpayPaymentOrder').mockResolvedValueOnce({
       data: {
         orderId: pendingOrder.id,
         orderNumber: pendingOrder.orderNumber,
-        razorpayOrderId: 'order_rzp_guest',
+        razorpayOrderId: 'order_rzp_auth',
         amountPaise: 119800,
         currency: 'INR',
-        keyId: 'rzp_test_guest',
+        keyId: 'rzp_test_auth',
         reused: false,
       },
     });
@@ -339,24 +344,21 @@ describe('CheckoutPage — guest, authenticated, idempotency, Pay at Store & Raz
       opts.onDismiss();
       return {};
     });
-    vi.spyOn(checkoutService, 'getGuestOrder').mockResolvedValue({ data: pendingOrder });
+    vi.spyOn(checkoutService, 'getMyOrder').mockResolvedValue({ data: pendingOrder });
 
-    const { router } = renderAt('/checkout');
+    const { router } = renderAt('/checkout', { autoRestore: true });
     await screen.findByRole('heading', { level: 1, name: /pickup checkout/i });
-    fireEvent.change(screen.getByLabelText(/full name/i), { target: { value: 'Asha Verma' } });
-    fireEvent.change(screen.getByLabelText(/email/i), { target: { value: 'asha@example.com' } });
-    fireEvent.change(screen.getByLabelText(/phone number/i), { target: { value: '+919876543210' } });
+    await screen.findByText('asha@example.com');
     fireEvent.click(screen.getByRole('radio', { name: /pay online \(razorpay\)/i }));
     fireEvent.click(screen.getByRole('button', { name: /place order & pay online/i }));
 
     await waitFor(() =>
-      expect(router.state.location.pathname).toBe('/orders/ORD-20261230-0001')
+      expect(router.state.location.pathname).toBe(`/orders/${pendingOrder.id}`)
     );
     expect(rzpCreateSpy).toHaveBeenCalledWith(
       expect.objectContaining({
-        isAuthenticated: false,
-        orderNumber: 'ORD-20261230-0001',
-        token: GUEST_TOKEN,
+        isAuthenticated: true,
+        orderId: pendingOrder.id,
       })
     );
     expect(
@@ -398,25 +400,22 @@ describe('CheckoutPage — guest, authenticated, idempotency, Pay at Store & Raz
   });
 
   it('reuses persisted idempotency key across remount/reload, retires it after recovery, and refuses unsafe submit when sessionStorage fails', async () => {
-    saveGuestCart([{ variantId: V1, quantity: 2 }]);
-    vi.spyOn(cartService, 'hydrateGuestCartItems').mockResolvedValue(makeHydratedCart());
+    const authOrder = makeOrder({ isGuestOrder: false });
+    mockAuthenticatedCustomer();
     const orderSpy = vi
       .spyOn(checkoutService, 'createOrder')
       .mockRejectedValueOnce(new ApiError('Timeout', { code: 'NETWORK_ERROR', isNetworkError: true }))
       .mockResolvedValueOnce({
         data: {
-          order: makeOrder(),
-          guestAccessToken: GUEST_TOKEN,
+          order: authOrder,
           idempotentReplay: true,
         },
       });
-    vi.spyOn(checkoutService, 'getGuestOrder').mockResolvedValue({ data: makeOrder() });
+    vi.spyOn(checkoutService, 'getMyOrder').mockResolvedValue({ data: authOrder });
 
-    const firstMount = renderAt('/checkout');
+    const firstMount = renderAt('/checkout', { autoRestore: true });
     await screen.findByRole('heading', { level: 1, name: /pickup checkout/i });
-    fireEvent.change(screen.getByLabelText(/full name/i), { target: { value: 'Asha Verma' } });
-    fireEvent.change(screen.getByLabelText(/email/i), { target: { value: 'asha@example.com' } });
-    fireEvent.change(screen.getByLabelText(/phone number/i), { target: { value: '+919876543210' } });
+    await screen.findByText('asha@example.com');
     fireEvent.click(screen.getByRole('button', { name: /place pickup order/i }));
 
     expect(await screen.findByRole('alert')).toHaveTextContent(/network error/i);
@@ -426,31 +425,28 @@ describe('CheckoutPage — guest, authenticated, idempotency, Pay at Store & Raz
     firstMount.unmount();
 
     // Simulate reload / remount and retry identical payload -> reuses EXACT same key, then retires it
-    const secondMount = renderAt('/checkout');
+    mockAuthenticatedCustomer();
+    const secondMount = renderAt('/checkout', { autoRestore: true });
     await screen.findByRole('heading', { level: 1, name: /pickup checkout/i });
-    fireEvent.change(screen.getByLabelText(/full name/i), { target: { value: 'Asha Verma' } });
-    fireEvent.change(screen.getByLabelText(/email/i), { target: { value: 'asha@example.com' } });
-    fireEvent.change(screen.getByLabelText(/phone number/i), { target: { value: '+919876543210' } });
+    await screen.findByText('asha@example.com');
     fireEvent.click(screen.getByRole('button', { name: /place pickup order/i }));
 
     await waitFor(() =>
-      expect(secondMount.router.state.location.pathname).toBe('/orders/ORD-20261230-0001')
+      expect(secondMount.router.state.location.pathname).toBe(`/orders/${authOrder.id}`)
     );
     expect(orderSpy.mock.calls[1][0].idempotencyKey).toBe(keyBeforeReload);
     expect(window.sessionStorage.getItem(CHECKOUT_IDEMPOTENCY_STORAGE_KEY)).toBeNull();
     secondMount.unmount();
 
     // Storage failure prevents submitting an order without reload-safe idempotency
-    saveGuestCart([{ variantId: V1, quantity: 2 }]);
+    mockAuthenticatedCustomer();
     vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
       throw new Error('Storage blocked');
     });
     const callsBeforeBlocked = orderSpy.mock.calls.length;
-    renderAt('/checkout');
+    renderAt('/checkout', { autoRestore: true });
     await screen.findByRole('heading', { level: 1, name: /pickup checkout/i });
-    fireEvent.change(screen.getByLabelText(/full name/i), { target: { value: 'Asha Verma' } });
-    fireEvent.change(screen.getByLabelText(/email/i), { target: { value: 'asha@example.com' } });
-    fireEvent.change(screen.getByLabelText(/phone number/i), { target: { value: '+919876543210' } });
+    await screen.findByText('asha@example.com');
     fireEvent.click(screen.getByRole('button', { name: /place pickup order/i }));
 
     expect(await screen.findByRole('alert')).toHaveTextContent(/enable session storage/i);
