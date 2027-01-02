@@ -7,3 +7,4 @@ export { LoadingState } from './StateViews.jsx';
 export { Dialog } from './Dialog.jsx';
 export { ConfirmDialog } from './ConfirmDialog.jsx';
 export { Pagination } from './Pagination.jsx';
+export { SearchableSelect } from './SearchableSelect.jsx';
