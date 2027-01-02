@@ -1,5 +1,6 @@
 import { Router } from 'express';
-import { optionalAuthenticate } from '../../middleware/auth.js';
+import { authenticate } from '../../middleware/auth.js';
+import { requireCustomer } from '../../middleware/rbac.js';
 import { validate } from '../../middleware/validate.js';
 import * as paymentController from './payment.controller.js';
 import {
@@ -11,14 +12,16 @@ export const paymentRoutes = Router();
 
 paymentRoutes.post(
   '/razorpay/create-order',
-  optionalAuthenticate,
+  authenticate,
+  requireCustomer,
   validate(createRazorpayOrderSchema),
   paymentController.createRazorpayOrder
 );
 
 paymentRoutes.post(
   '/razorpay/verify',
-  optionalAuthenticate,
+  authenticate,
+  requireCustomer,
   validate(verifyRazorpayPaymentSchema),
   paymentController.verifyRazorpayPayment
 );
