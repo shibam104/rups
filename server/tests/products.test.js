@@ -1109,4 +1109,48 @@ describe('Phase 2B.1 consistency, concurrency, option keys & DB pagination', () 
       ).status
     ).toBe(422);
   });
+
+  it('allows updating variant mrpPaise >= pricePaise via findByIdAndUpdate and rejects mrpPaise < pricePaise', async () => {
+    const adminToken = await createToken('admin', 'mrp-fix@prod.test');
+    const { category, brand } = await seedCatalog(adminToken);
+
+    const created = await request(app)
+      .post('/api/v1/admin/products')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({
+        name: 'Lakme Eyeliner',
+        slug: 'lakme-eyeliner-mrp-test',
+        description: 'MRP update regression check',
+        categoryId: category.id,
+        brandId: brand.id,
+        hasVariants: false,
+        variants: [{ sku: 'LAK-MRP-1', label: 'Default', pricePaise: 80020 }],
+      });
+    expect(created.status).toBe(201);
+    const variantId = created.body.data.variants[0].id;
+
+    // Updating both pricePaise and mrpPaise where mrpPaise >= pricePaise MUST succeed (200)
+    const okBoth = await request(app)
+      .patch(`/api/v1/admin/variants/${variantId}`)
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ pricePaise: 80020, mrpPaise: 100050, lowStockThreshold: 1000 });
+    expect(okBoth.status).toBe(200);
+    expect(okBoth.body.data.mrpPaise).toBe(100050);
+
+    // Updating mrpPaise alone >= existing pricePaise MUST succeed (200)
+    const okMrpOnly = await request(app)
+      .patch(`/api/v1/admin/variants/${variantId}`)
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ mrpPaise: 120000 });
+    expect(okMrpOnly.status).toBe(200);
+    expect(okMrpOnly.body.data.mrpPaise).toBe(120000);
+
+    // Updating mrpPaise < existing pricePaise MUST still be rejected (422 INVALID_MRP)
+    const badMrp = await request(app)
+      .patch(`/api/v1/admin/variants/${variantId}`)
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ mrpPaise: 50000 });
+    expect(badMrp.status).toBe(422);
+    expect(badMrp.body.error.code).toBe('INVALID_MRP');
+  });
 });
