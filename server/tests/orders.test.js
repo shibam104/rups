@@ -11,6 +11,7 @@ import { Cart } from '../src/modules/cart/cart.model.js';
 import { InventoryTransaction } from '../src/modules/inventory/inventoryTransaction.model.js';
 import { StoreSetting } from '../src/modules/settings/storeSetting.model.js';
 import { Order } from '../src/modules/orders/order.model.js';
+import { createOrder } from '../src/modules/orders/order.service.js';
 import { Payment } from '../src/modules/payments/payment.model.js';
 import { expireOverdueReservations } from '../src/jobs/expireReservations.job.js';
 import { clearTestDB, startTestDB, stopTestDB } from './setup.js';
@@ -324,18 +325,29 @@ describe('Phase 3A — Cart, Checkout, Order & Inventory Reservation Engine', ()
     expect(otherUser.body.data.order.id).not.toBe(first.body.data.order.id);
   });
 
-  it('supports guest checkout with hashed token anti-enumeration and blocks order-number guessing', async () => {
+  it('blocks unauthenticated POST /orders while preserving historical guest lookup and cancel', async () => {
     const { variant } = await seedVariant({ sku: 'GUEST-1', pricePaise: 35000, stock: 5 });
 
-    const createRes = await request(app)
+    // New unauthenticated order creation is rejected (sign-in required)
+    const unauthCreate = await request(app)
       .post('/api/v1/orders')
       .send({
         paymentMethod: 'PAY_AT_STORE',
         guest: { name: 'Guest Shopper', email: 'guest@example.com', phone: '9876500000' },
         items: [{ variantId: variant._id.toString(), quantity: 1 }],
       });
-    expect(createRes.status).toBe(201);
-    const { order, guestAccessToken } = createRes.body.data;
+    expect(unauthCreate.status).toBe(401);
+
+    // Seed a historical guest order via the service layer to keep verifying legacy lookup/cancel
+    const { order, guestAccessToken } = await createOrder(
+      {
+        paymentMethod: 'PAY_AT_STORE',
+        guest: { name: 'Guest Shopper', email: 'guest@example.com', phone: '9876500000' },
+        items: [{ variantId: variant._id.toString(), quantity: 1 }],
+      },
+      null,
+      null
+    );
     expect(guestAccessToken).toHaveLength(64);
 
     // Plaintext token is NOT stored in MongoDB
@@ -538,14 +550,11 @@ describe('Phase 3A — Cart, Checkout, Order & Inventory Reservation Engine', ()
       items: [{ variantId: variant._id.toString(), quantity: 1 }],
     };
 
-    // Initial idempotent guest checkout
-    const first = await request(app)
-      .post('/api/v1/orders')
-      .set('Idempotency-Key', 'guest-key-001')
-      .send(payloadA);
-    expect(first.status).toBe(201);
-    const token1 = first.body.data.guestAccessToken;
-    const order1 = first.body.data.order;
+    // Initial idempotent guest order via service layer (HTTP checkout now requires sign-in)
+    const first = await createOrder(payloadA, null, 'guest-key-001');
+    expect(first.idempotentReplay).toBe(false);
+    const token1 = first.guestAccessToken;
+    const order1 = first.order;
     expect(token1).toHaveLength(64);
 
     // MongoDB stores only SHA-256 hash, never plaintext
@@ -554,53 +563,61 @@ describe('Phase 3A — Cart, Checkout, Order & Inventory Reservation Engine', ()
     expect(dbOrder.guestAccessTokenHash).not.toBe(token1);
 
     // Repeat identical request -> recovers same order and same usable token
-    const replay = await request(app)
-      .post('/api/v1/orders')
-      .set('Idempotency-Key', 'guest-key-001')
-      .send(payloadA);
-    expect(replay.status).toBe(200);
-    expect(replay.body.data.idempotentReplay).toBe(true);
-    expect(replay.body.data.order.id).toBe(order1.id);
-    expect(replay.body.data.guestAccessToken).toBe(token1);
+    const replay = await createOrder(payloadA, null, 'guest-key-001');
+    expect(replay.idempotentReplay).toBe(true);
+    expect(replay.order.id).toBe(order1.id);
+    expect(replay.guestAccessToken).toBe(token1);
 
     // Recovered token successfully accesses guest order via X-Guest-Token header
     const lookup = await request(app)
       .get(`/api/v1/orders/guest?orderNumber=${order1.orderNumber}`)
-      .set('X-Guest-Token', replay.body.data.guestAccessToken);
+      .set('X-Guest-Token', replay.guestAccessToken);
     expect(lookup.status).toBe(200);
     expect(lookup.body.data.id).toBe(order1.id);
 
     // Different payload with same key -> 409
-    const mismatch = await request(app)
-      .post('/api/v1/orders')
-      .set('Idempotency-Key', 'guest-key-001')
-      .send({
-        ...payloadA,
-        items: [{ variantId: variant._id.toString(), quantity: 2 }],
-      });
-    expect(mismatch.status).toBe(409);
-    expect(mismatch.body.error.code).toBe('IDEMPOTENCY_KEY_REUSED_WITH_DIFFERENT_PAYLOAD');
+    await expect(
+      createOrder(
+        {
+          ...payloadA,
+          items: [{ variantId: variant._id.toString(), quantity: 2 }],
+        },
+        null,
+        'guest-key-001'
+      )
+    ).rejects.toMatchObject({
+      statusCode: 409,
+      code: 'IDEMPOTENCY_KEY_REUSED_WITH_DIFFERENT_PAYLOAD',
+    });
 
     // Changed pickupNotes or guest.name with same key -> 409 (Phase 4E.1)
-    const notesMismatch = await request(app)
-      .post('/api/v1/orders')
-      .set('Idempotency-Key', 'guest-key-001')
-      .send({
-        ...payloadA,
-        pickupNotes: 'Changed note',
-      });
-    expect(notesMismatch.status).toBe(409);
-    expect(notesMismatch.body.error.code).toBe('IDEMPOTENCY_KEY_REUSED_WITH_DIFFERENT_PAYLOAD');
+    await expect(
+      createOrder(
+        {
+          ...payloadA,
+          pickupNotes: 'Changed note',
+        },
+        null,
+        'guest-key-001'
+      )
+    ).rejects.toMatchObject({
+      statusCode: 409,
+      code: 'IDEMPOTENCY_KEY_REUSED_WITH_DIFFERENT_PAYLOAD',
+    });
 
-    const nameMismatch = await request(app)
-      .post('/api/v1/orders')
-      .set('Idempotency-Key', 'guest-key-001')
-      .send({
-        ...payloadA,
-        guest: { ...payloadA.guest, name: 'Different Name' },
-      });
-    expect(nameMismatch.status).toBe(409);
-    expect(nameMismatch.body.error.code).toBe('IDEMPOTENCY_KEY_REUSED_WITH_DIFFERENT_PAYLOAD');
+    await expect(
+      createOrder(
+        {
+          ...payloadA,
+          guest: { ...payloadA.guest, name: 'Different Name' },
+        },
+        null,
+        'guest-key-001'
+      )
+    ).rejects.toMatchObject({
+      statusCode: 409,
+      code: 'IDEMPOTENCY_KEY_REUSED_WITH_DIFFERENT_PAYLOAD',
+    });
 
     // Identical guest request with pickupNotes + name replays and recovers token
     const payloadWithNotes = {
@@ -609,38 +626,31 @@ describe('Phase 3A — Cart, Checkout, Order & Inventory Reservation Engine', ()
       guest: { name: 'Guest Notes', email: 'guestnotes@example.com', phone: '9876504444' },
       items: [{ variantId: variant._id.toString(), quantity: 1 }],
     };
-    const notesFirst = await request(app)
-      .post('/api/v1/orders')
-      .set('Idempotency-Key', 'guest-key-notes')
-      .send(payloadWithNotes);
-    expect(notesFirst.status).toBe(201);
-    const notesReplay = await request(app)
-      .post('/api/v1/orders')
-      .set('Idempotency-Key', 'guest-key-notes')
-      .send(payloadWithNotes);
-    expect(notesReplay.status).toBe(200);
-    expect(notesReplay.body.data.idempotentReplay).toBe(true);
-    expect(notesReplay.body.data.order.id).toBe(notesFirst.body.data.order.id);
-    expect(notesReplay.body.data.guestAccessToken).toBe(notesFirst.body.data.guestAccessToken);
+    const notesFirst = await createOrder(payloadWithNotes, null, 'guest-key-notes');
+    expect(notesFirst.idempotentReplay).toBe(false);
+    const notesReplay = await createOrder(payloadWithNotes, null, 'guest-key-notes');
+    expect(notesReplay.idempotentReplay).toBe(true);
+    expect(notesReplay.order.id).toBe(notesFirst.order.id);
+    expect(notesReplay.guestAccessToken).toBe(notesFirst.guestAccessToken);
 
     // Different guest scope with the same key gets an independent order + different token
-    const guestB = await request(app)
-      .post('/api/v1/orders')
-      .set('Idempotency-Key', 'guest-key-001')
-      .send({
+    const guestB = await createOrder(
+      {
         ...payloadA,
         guest: { name: 'Guest B', email: 'guestb@example.com', phone: '9876502222' },
-      });
-    expect(guestB.status).toBe(201);
-    expect(guestB.body.data.order.id).not.toBe(order1.id);
-    expect(guestB.body.data.guestAccessToken).not.toBe(token1);
+      },
+      null,
+      'guest-key-001'
+    );
+    expect(guestB.order.id).not.toBe(order1.id);
+    expect(guestB.guestAccessToken).not.toBe(token1);
 
     // Guest B's token cannot access Guest A's order (uniform 404)
     expect(
       (
         await request(app)
           .get(`/api/v1/orders/guest?orderNumber=${order1.orderNumber}`)
-          .set('X-Guest-Token', guestB.body.data.guestAccessToken)
+          .set('X-Guest-Token', guestB.guestAccessToken)
       ).status
     ).toBe(404);
 
@@ -651,12 +661,12 @@ describe('Phase 3A — Cart, Checkout, Order & Inventory Reservation Engine', ()
       items: [{ variantId: variant._id.toString(), quantity: 1 }],
     };
     const [r1, r2] = await Promise.all([
-      request(app).post('/api/v1/orders').set('Idempotency-Key', 'guest-race-key').send(payloadC),
-      request(app).post('/api/v1/orders').set('Idempotency-Key', 'guest-race-key').send(payloadC),
+      createOrder(payloadC, null, 'guest-race-key'),
+      createOrder(payloadC, null, 'guest-race-key'),
     ]);
-    expect([r1.status, r2.status].sort((a, b) => a - b)).toEqual([200, 201]);
-    expect(r1.body.data.order.id).toBe(r2.body.data.order.id);
-    expect(r1.body.data.guestAccessToken).toBe(r2.body.data.guestAccessToken);
+    expect([r1.idempotentReplay, r2.idempotentReplay].sort()).toEqual([false, true]);
+    expect(r1.order.id).toBe(r2.order.id);
+    expect(r1.guestAccessToken).toBe(r2.guestAccessToken);
     expect((await ProductVariant.findById(variant._id).lean()).reservedQuantity).toBe(4);
   });
 
