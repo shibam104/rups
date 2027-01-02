@@ -52,7 +52,19 @@ const productVariantSchema = new mongoose.Schema(
       validate: {
         validator(value) {
           if (value === null || value === undefined) return true;
-          return Number.isInteger(value) && value >= this.pricePaise;
+          if (!Number.isInteger(value)) return false;
+          // In query-level updates (findByIdAndUpdate + runValidators), `this` is a Query,
+          // so `this.pricePaise` is undefined. Cross-field validation runs in updateVariant()
+          // and against the update payload when pricePaise is present.
+          if (typeof this?.getUpdate === 'function') {
+            const update = this.getUpdate() || {};
+            const price = update.$set?.pricePaise ?? update.pricePaise;
+            if (typeof price === 'number') {
+              return value >= price;
+            }
+            return true;
+          }
+          return value >= this.pricePaise;
         },
         message: 'mrpPaise must be an integer greater than or equal to pricePaise',
       },
