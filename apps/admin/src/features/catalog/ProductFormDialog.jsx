@@ -1,6 +1,6 @@
 import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { Plus, Trash2 } from 'lucide-react';
-import { Button, Dialog, Input } from '../../components/ui/index.js';
+import { Button, Dialog, Input, SearchableSelect } from '../../components/ui/index.js';
 import {
   SKU_RE,
   SLUG_RE,
@@ -114,6 +114,17 @@ export function ProductFormDialog({
   const orderedCategories = useMemo(
     () => buildCategoryHierarchy(categories).ordered,
     [categories]
+  );
+
+  const categoryOptions = useMemo(
+    () =>
+      orderedCategories.map((cat) => ({
+        value: cat.id,
+        label: cat.name,
+        displayLabel: `${'\u2014 '.repeat(cat.depth)}${cat.name}${!cat.isActive ? ' (Inactive)' : ''}`,
+        searchText: `${cat.name} ${cat.slug || ''}`.trim(),
+      })),
+    [orderedCategories]
   );
 
   const parsedOptionNames = useMemo(() => {
@@ -423,29 +434,23 @@ export function ProductFormDialog({
           </div>
 
           <div className="grid gap-4 sm:grid-cols-3">
-            <div>
-              <label htmlFor={categoryIdInput} className="mb-1.5 block text-sm font-medium text-ink">
-                Category
-              </label>
-              <select
-                id={categoryIdInput}
-                value={categoryId}
-                onChange={(e) => setCategoryId(e.target.value)}
-                className="block w-full rounded-md border border-border bg-surface px-3 py-2 text-sm text-ink focus:border-accent focus:outline-none focus:ring-1 focus:ring-accent"
-              >
-                <option value="">Select category...</option>
-                {orderedCategories.map((cat) => (
-                  <option key={cat.id} value={cat.id}>
-                    {'\u2014 '.repeat(cat.depth)}
-                    {cat.name}
-                    {!cat.isActive ? ' (Inactive)' : ''}
-                  </option>
-                ))}
-              </select>
-              {fieldErrors.categoryId ? (
-                <p className="mt-1 text-xs text-danger">{fieldErrors.categoryId}</p>
-              ) : null}
-            </div>
+            <SearchableSelect
+              id={categoryIdInput}
+              label="Category"
+              options={categoryOptions}
+              value={categoryId}
+              onChange={(nextId) => {
+                setCategoryId(nextId);
+                if (nextId && fieldErrors.categoryId) {
+                  setFieldErrors((prev) => ({ ...prev, categoryId: undefined }));
+                }
+              }}
+              placeholder="Search or select category..."
+              emptyMessage="No matching categories found."
+              clearLabel="Clear category"
+              error={fieldErrors.categoryId}
+              required
+            />
 
             <div>
               <label htmlFor={brandIdInput} className="mb-1.5 block text-sm font-medium text-ink">
