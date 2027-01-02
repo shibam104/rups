@@ -42,9 +42,9 @@ describe('Storefront layout & routing', () => {
     vi.restoreAllMocks();
   });
 
-  it('routes /checkout to pickup checkout and unknown paths to 404 fallback', () => {
+  it('redirects unauthenticated /checkout to /login and routes unknown paths to 404 fallback', async () => {
     renderAt('/checkout');
-    expect(screen.getByText(/Your shopping bag is empty/i)).toBeInTheDocument();
+    expect(await screen.findByRole('heading', { level: 1, name: /sign in/i })).toBeInTheDocument();
 
     renderAt('/does-not-exist');
     expect(screen.getByText(/Page not found/i)).toBeInTheDocument();

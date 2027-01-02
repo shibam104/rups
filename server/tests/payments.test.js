@@ -351,41 +351,55 @@ describe('Phase 3B.1 — Razorpay Order Creation & Payment Verification', () => 
     );
   });
 
-  it('supports guest Razorpay initiation and flags expired reservation on late browser verify', async () => {
-    const variant = await seedVariant('PAY-GUEST', 35000, 5);
+  it('rejects unauthenticated Razorpay endpoints and flags expired reservation on late browser verify', async () => {
+    const customer = await createUserAndToken('customer', 'latepay@test.com');
+    const variant = await seedVariant('PAY-LATE', 35000, 5);
 
-    const orderRes = await request(app)
-      .post('/api/v1/orders')
-      .send({
-        paymentMethod: 'RAZORPAY',
-        guest: { name: 'Guest Pay', email: 'gpay@example.com', phone: '9876509999' },
-        items: [{ variantId: variant._id.toString(), quantity: 1 }],
-      });
-    const { order, guestAccessToken } = orderRes.body.data;
-
-    const rzpClient = getRazorpayClient();
-    vi.spyOn(rzpClient.orders, 'create').mockResolvedValue({
-      id: 'order_GUEST123',
-      amount: order.totalPaise,
-      currency: 'INR',
-    });
-
-    // Wrong guest token -> uniform 404
+    // Unauthenticated callers must sign in before creating orders or initiating/verifying payments
     expect(
       (
         await request(app)
           .post('/api/v1/payments/razorpay/create-order')
-          .send({ orderNumber: order.orderNumber, token: 'b'.repeat(64) })
+          .send({ orderNumber: 'ORD-000001' })
       ).status
-    ).toBe(404);
+    ).toBe(401);
+    expect(
+      (
+        await request(app)
+          .post('/api/v1/payments/razorpay/verify')
+          .send({
+            orderNumber: 'ORD-000001',
+            razorpayOrderId: 'order_GUEST123',
+            razorpayPaymentId: 'pay_LATE999',
+            razorpaySignature: signCheckout('order_GUEST123', 'pay_LATE999'),
+          })
+      ).status
+    ).toBe(401);
 
-    // Valid guest token succeeds
-    const gCreate = await request(app)
+    const orderRes = await request(app)
+      .post('/api/v1/orders')
+      .set('Authorization', `Bearer ${customer.token}`)
+      .send({
+        paymentMethod: 'RAZORPAY',
+        items: [{ variantId: variant._id.toString(), quantity: 1 }],
+      });
+    expect(orderRes.status).toBe(201);
+    const { order } = orderRes.body.data;
+
+    const rzpClient = getRazorpayClient();
+    vi.spyOn(rzpClient.orders, 'create').mockResolvedValue({
+      id: 'order_LATE123',
+      amount: order.totalPaise,
+      currency: 'INR',
+    });
+
+    // Authenticated customer initiation succeeds
+    const cCreate = await request(app)
       .post('/api/v1/payments/razorpay/create-order')
-      .set('X-Guest-Token', guestAccessToken)
+      .set('Authorization', `Bearer ${customer.token}`)
       .send({ orderNumber: order.orderNumber });
-    expect(gCreate.status).toBe(200);
-    expect(gCreate.body.data.razorpayOrderId).toBe('order_GUEST123');
+    expect(cCreate.status).toBe(200);
+    expect(cCreate.body.data.razorpayOrderId).toBe('order_LATE123');
 
     // Simulate expired reservation before browser verify arrives
     await Order.updateOne(
@@ -395,12 +409,12 @@ describe('Phase 3B.1 — Razorpay Order Creation & Payment Verification', () => 
 
     const lateVerify = await request(app)
       .post('/api/v1/payments/razorpay/verify')
-      .set('X-Guest-Token', guestAccessToken)
+      .set('Authorization', `Bearer ${customer.token}`)
       .send({
         orderNumber: order.orderNumber,
-        razorpayOrderId: 'order_GUEST123',
+        razorpayOrderId: 'order_LATE123',
         razorpayPaymentId: 'pay_LATE999',
-        razorpaySignature: signCheckout('order_GUEST123', 'pay_LATE999'),
+        razorpaySignature: signCheckout('order_LATE123', 'pay_LATE999'),
       });
     expect(lateVerify.status).toBe(200);
     expect(lateVerify.body.data.needsManualReview).toBe(true);

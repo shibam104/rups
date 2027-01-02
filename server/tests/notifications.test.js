@@ -12,6 +12,7 @@ import { Brand } from '../src/modules/brands/brand.model.js';
 import { Product } from '../src/modules/products/product.model.js';
 import { ProductVariant } from '../src/modules/products/productVariant.model.js';
 import { Order } from '../src/modules/orders/order.model.js';
+import { createOrder } from '../src/modules/orders/order.service.js';
 import { Payment } from '../src/modules/payments/payment.model.js';
 import { Notification } from '../src/modules/notifications/notification.model.js';
 import {
@@ -817,10 +818,9 @@ describe('Phase 3B.4 — Email Notifications & Reliable Delivery', () => {
         'Matte Lipstick <script>alert(1)</script>'
       );
 
-      // Guest checkout order
-      const guestRes = await request(app)
-        .post('/api/v1/orders')
-        .send({
+      // Historical guest order seeded via service layer
+      const guestResult = await createOrder(
+        {
           paymentMethod: 'PAY_AT_STORE',
           guest: {
             name: '<img src=x onerror=alert(2)> Guest',
@@ -828,12 +828,14 @@ describe('Phase 3B.4 — Email Notifications & Reliable Delivery', () => {
             phone: '9999999999',
           },
           items: [{ variantId: variant._id.toString(), quantity: 1 }],
-        });
-      expect(guestRes.status).toBe(201);
-      const guestToken = guestRes.body.data.guestAccessToken;
+        },
+        null,
+        null
+      );
+      const guestToken = guestResult.guestAccessToken;
       expect(guestToken).toBeTruthy();
 
-      const notif = await Notification.findOne({ orderId: guestRes.body.data.order.id }).lean();
+      const notif = await Notification.findOne({ orderId: guestResult.order.id }).lean();
       expect(JSON.stringify(notif.templateData)).not.toContain(guestToken);
       expect(notif.templateData.guestAccessToken).toBeUndefined();
       expect(notif.templateData.guestAccessTokenHash).toBeUndefined();

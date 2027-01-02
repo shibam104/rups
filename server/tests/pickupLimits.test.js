@@ -9,6 +9,7 @@ import { Product } from '../src/modules/products/product.model.js';
 import { ProductVariant } from '../src/modules/products/productVariant.model.js';
 import { StoreSetting } from '../src/modules/settings/storeSetting.model.js';
 import { Order } from '../src/modules/orders/order.model.js';
+import { createOrder } from '../src/modules/orders/order.service.js';
 import { Payment } from '../src/modules/payments/payment.model.js';
 import { clearTestDB, startTestDB, stopTestDB } from './setup.js';
 
@@ -172,24 +173,28 @@ describe('SEC-001 — Pay-at-Store pickup reservation caps & concurrency safety'
       });
     expect(c2Order.status).toBe(201);
 
-    // Guest sharing c1's email/phone is governed by guest cap (1), independent of customer cap
-    const g1 = await request(app)
-      .post('/api/v1/orders')
-      .send({
+    // Guest sharing c1's email/phone is governed by guest cap (1), independent of customer cap (service-level)
+    const g1 = await createOrder(
+      {
         paymentMethod: 'PAY_AT_STORE',
         guest: { name: 'Guest Same Email', email: 'c1@cap.test', phone: '9111111111' },
         items: [{ variantId: variant._id.toString(), quantity: 1 }],
-      });
-    expect(g1.status).toBe(201);
-    const g2 = await request(app)
-      .post('/api/v1/orders')
-      .send({
-        paymentMethod: 'PAY_AT_STORE',
-        guest: { name: 'Guest Same Email', email: 'c1@cap.test', phone: '9111111111' },
-        items: [{ variantId: variant._id.toString(), quantity: 1 }],
-      });
-    expect(g2.status).toBe(429);
-    expect(g2.body.error.code).toBe('GUEST_PICKUP_LIMIT_REACHED');
+      },
+      null,
+      null
+    );
+    expect(g1.order.id).toBeTruthy();
+    await expect(
+      createOrder(
+        {
+          paymentMethod: 'PAY_AT_STORE',
+          guest: { name: 'Guest Same Email', email: 'c1@cap.test', phone: '9111111111' },
+          items: [{ variantId: variant._id.toString(), quantity: 1 }],
+        },
+        null,
+        null
+      )
+    ).rejects.toMatchObject({ statusCode: 429, code: 'GUEST_PICKUP_LIMIT_REACHED' });
 
     // Cancel o1, mark o2 EXPIRED -> both free capacity; COLLECTED order also does not consume cap
     const cancelO1 = await request(app)
@@ -273,34 +278,36 @@ describe('SEC-001 — Pay-at-Store pickup reservation caps & concurrency safety'
     const variant = await seedVariant('CAP-RACE-GUEST', 50);
 
     // 5 concurrent checkouts for a brand-new guest contact (tests pre-ensure + WriteConflict lock)
-    const sameContactResponses = await Promise.all(
+    const sameContactResponses = await Promise.allSettled(
       [1, 2, 3, 4, 5].map((i) =>
-        request(app)
-          .post('/api/v1/orders')
-          .set('Idempotency-Key', `race-guest-same-${i}`)
-          .send({
+        createOrder(
+          {
             paymentMethod: 'PAY_AT_STORE',
             guest: { name: 'Guest Race', email: 'guest-race@cap.test', phone: '9444444444' },
             items: [{ variantId: variant._id.toString(), quantity: 1 }],
-          })
+          },
+          null,
+          `race-guest-same-${i}`
+        )
       )
     );
 
-    expect(sameContactResponses.filter((r) => r.status === 201)).toHaveLength(2);
+    expect(sameContactResponses.filter((r) => r.status === 'fulfilled')).toHaveLength(2);
     expect(
       sameContactResponses.filter(
-        (r) => r.status === 429 && r.body.error.code === 'GUEST_PICKUP_LIMIT_REACHED'
+        (r) =>
+          r.status === 'rejected' &&
+          r.reason?.statusCode === 429 &&
+          r.reason?.code === 'GUEST_PICKUP_LIMIT_REACHED'
       )
     ).toHaveLength(3);
     expect((await ProductVariant.findById(variant._id).lean()).reservedQuantity).toBe(2);
 
     // 5 concurrent checkouts sharing ONLY phone (different emails)
-    const samePhoneResponses = await Promise.all(
+    const samePhoneResponses = await Promise.allSettled(
       [1, 2, 3, 4, 5].map((i) =>
-        request(app)
-          .post('/api/v1/orders')
-          .set('Idempotency-Key', `race-guest-phone-${i}`)
-          .send({
+        createOrder(
+          {
             paymentMethod: 'PAY_AT_STORE',
             guest: {
               name: `Guest Phone ${i}`,
@@ -308,14 +315,20 @@ describe('SEC-001 — Pay-at-Store pickup reservation caps & concurrency safety'
               phone: '9555555555',
             },
             items: [{ variantId: variant._id.toString(), quantity: 1 }],
-          })
+          },
+          null,
+          `race-guest-phone-${i}`
+        )
       )
     );
 
-    expect(samePhoneResponses.filter((r) => r.status === 201)).toHaveLength(2);
+    expect(samePhoneResponses.filter((r) => r.status === 'fulfilled')).toHaveLength(2);
     expect(
       samePhoneResponses.filter(
-        (r) => r.status === 429 && r.body.error.code === 'GUEST_PICKUP_LIMIT_REACHED'
+        (r) =>
+          r.status === 'rejected' &&
+          r.reason?.statusCode === 429 &&
+          r.reason?.code === 'GUEST_PICKUP_LIMIT_REACHED'
       )
     ).toHaveLength(3);
     expect((await ProductVariant.findById(variant._id).lean()).reservedQuantity).toBe(4);
@@ -325,45 +338,51 @@ describe('SEC-001 — Pay-at-Store pickup reservation caps & concurrency safety'
     const variant = await seedVariant('CAP-GUEST-INACTIVE', 20);
     const guest = { name: 'Guest Cycle', email: 'cycle@cap.test', phone: '9666666666' };
 
-    const g1 = await request(app)
-      .post('/api/v1/orders')
-      .send({
+    const g1 = await createOrder(
+      {
         paymentMethod: 'PAY_AT_STORE',
         guest,
         items: [{ variantId: variant._id.toString(), quantity: 1 }],
-      });
-    const g2 = await request(app)
-      .post('/api/v1/orders')
-      .send({
+      },
+      null,
+      null
+    );
+    const g2 = await createOrder(
+      {
         paymentMethod: 'PAY_AT_STORE',
         guest,
         items: [{ variantId: variant._id.toString(), quantity: 1 }],
-      });
-    expect(g1.status).toBe(201);
-    expect(g2.status).toBe(201);
+      },
+      null,
+      null
+    );
+    expect(g1.order.id).toBeTruthy();
+    expect(g2.order.id).toBeTruthy();
 
-    const g3 = await request(app)
-      .post('/api/v1/orders')
-      .send({
-        paymentMethod: 'PAY_AT_STORE',
-        guest,
-        items: [{ variantId: variant._id.toString(), quantity: 1 }],
-      });
-    expect(g3.status).toBe(429);
-    expect(g3.body.error.code).toBe('GUEST_PICKUP_LIMIT_REACHED');
+    await expect(
+      createOrder(
+        {
+          paymentMethod: 'PAY_AT_STORE',
+          guest,
+          items: [{ variantId: variant._id.toString(), quantity: 1 }],
+        },
+        null,
+        null
+      )
+    ).rejects.toMatchObject({ statusCode: 429, code: 'GUEST_PICKUP_LIMIT_REACHED' });
 
     // Cancel g1 via guest endpoint, mark g2 COLLECTED
     const cancelRes = await request(app)
       .post('/api/v1/orders/guest/cancel')
       .send({
-        orderNumber: g1.body.data.order.orderNumber,
-        token: g1.body.data.guestAccessToken,
+        orderNumber: g1.order.orderNumber,
+        token: g1.guestAccessToken,
         reason: 'Cannot visit today',
       });
     expect(cancelRes.status).toBe(200);
 
     await Order.updateOne(
-      { _id: g2.body.data.order.id },
+      { _id: g2.order.id },
       {
         $set: {
           orderStatus: 'COLLECTED',
@@ -375,21 +394,25 @@ describe('SEC-001 — Pay-at-Store pickup reservation caps & concurrency safety'
     );
 
     // Now guest can place 2 more orders again
-    const g4 = await request(app)
-      .post('/api/v1/orders')
-      .send({
+    const g4 = await createOrder(
+      {
         paymentMethod: 'PAY_AT_STORE',
         guest,
         items: [{ variantId: variant._id.toString(), quantity: 1 }],
-      });
-    const g5 = await request(app)
-      .post('/api/v1/orders')
-      .send({
+      },
+      null,
+      null
+    );
+    const g5 = await createOrder(
+      {
         paymentMethod: 'PAY_AT_STORE',
         guest,
         items: [{ variantId: variant._id.toString(), quantity: 1 }],
-      });
-    expect(g4.status).toBe(201);
-    expect(g5.status).toBe(201);
+      },
+      null,
+      null
+    );
+    expect(g4.order.id).toBeTruthy();
+    expect(g5.order.id).toBeTruthy();
   });
 });

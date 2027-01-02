@@ -1,9 +1,10 @@
 import { useEffect, useMemo, useState } from 'react';
-import { Link, useParams } from 'react-router-dom';
+import { Link, useLocation, useNavigate, useParams } from 'react-router-dom';
 import { MapPin, SearchX, ShoppingBag } from 'lucide-react';
 import { appConfig } from '../lib/config.js';
 import { getUserFriendlyErrorMessage } from '../lib/errors.js';
 import { useAsync } from '../hooks/useAsync.js';
+import { useAuth } from '../context/AuthContext.jsx';
 import { useCart } from '../context/CartContext.jsx';
 import { useFeedback } from '../context/FeedbackContext.jsx';
 import { MAX_CART_QTY } from '../features/cart/guestCartStorage.js';
@@ -32,9 +33,12 @@ function pickInitialVariant(product) {
 
 export function ProductDetailPage() {
   const { slug } = useParams();
+  const navigate = useNavigate();
+  const location = useLocation();
   const [selectedVariantId, setSelectedVariantId] = useState(null);
   const [quantity, setQuantity] = useState(1);
   const [addError, setAddError] = useState('');
+  const { isAuthenticated, isInitializing } = useAuth();
   const { addItem, isVariantMutating } = useCart();
   const { notify } = useFeedback();
 
@@ -74,6 +78,12 @@ export function ProductDetailPage() {
 
   const handleAddToCart = async () => {
     if (!selectedVariant || !selectedVariant.inStock || isAdding) return;
+    if (!isAuthenticated) {
+      navigate('/login', {
+        state: { from: `${location.pathname}${location.search}` },
+      });
+      return;
+    }
     setAddError('');
     try {
       const res = await addItem({
@@ -231,9 +241,26 @@ export function ProductDetailPage() {
                 disabled={!selectedVariant || !selectedVariant.inStock}
               >
                 <ShoppingBag className="h-4 w-4" aria-hidden="true" />
-                {selectedVariant?.inStock ? 'Add to Bag' : 'Out of Stock'}
+                {selectedVariant?.inStock
+                  ? isAuthenticated
+                    ? 'Add to Bag'
+                    : 'Sign In to Add to Bag'
+                  : 'Out of Stock'}
               </Button>
             </div>
+            {!isInitializing && !isAuthenticated ? (
+              <p className="text-xs text-ink-muted">
+                Browse freely —{' '}
+                <Link
+                  to="/login"
+                  state={{ from: `${location.pathname}${location.search}` }}
+                  className="font-medium text-accent underline underline-offset-2"
+                >
+                  sign in
+                </Link>{' '}
+                to add items to your bag and place orders.
+              </p>
+            ) : null}
             {addError ? (
               <p role="alert" className="text-xs text-danger">
                 {addError}

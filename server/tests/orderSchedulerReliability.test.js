@@ -8,6 +8,7 @@ import { Brand } from '../src/modules/brands/brand.model.js';
 import { Product } from '../src/modules/products/product.model.js';
 import { ProductVariant } from '../src/modules/products/productVariant.model.js';
 import { Order } from '../src/modules/orders/order.model.js';
+import { createOrder } from '../src/modules/orders/order.service.js';
 import { Payment } from '../src/modules/payments/payment.model.js';
 import { SchedulerLease } from '../src/jobs/schedulerLease.model.js';
 import {
@@ -243,16 +244,16 @@ describe('ORDER-001 — Admin order detail operational DTO & role-based visibili
     expect(JSON.stringify(custRes.body)).not.toContain('order_CANON_123');
     expect(JSON.stringify(custRes.body)).not.toContain('order_ORPH_999');
 
-    // 2. Guest order with minimal payment fields (safe null/empty defaults for admin)
-    const guestCreate = await request(app)
-      .post('/api/v1/orders')
-      .send({
+    // 2. Historical guest order with minimal payment fields (safe null/empty defaults for admin)
+    const { order: guestOrder, guestAccessToken: guestToken } = await createOrder(
+      {
         paymentMethod: 'PAY_AT_STORE',
         guest: { name: 'Guest Shopper', email: 'guest@test.com', phone: '9876500000' },
         items: [{ variantId: variant._id.toString(), quantity: 1 }],
-      });
-    const guestOrder = guestCreate.body.data.order;
-    const guestToken = guestCreate.body.data.guestAccessToken;
+      },
+      null,
+      null
+    );
 
     await Payment.updateOne(
       { orderId: guestOrder.id },

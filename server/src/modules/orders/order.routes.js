@@ -1,5 +1,5 @@
 import { Router } from 'express';
-import { authenticate, optionalAuthenticate } from '../../middleware/auth.js';
+import { authenticate } from '../../middleware/auth.js';
 import { requireAdmin, requireCustomer, requireStaffOrAdmin } from '../../middleware/rbac.js';
 import { validate } from '../../middleware/validate.js';
 import * as orderController from './order.controller.js';
@@ -20,8 +20,14 @@ import {
 
 export const orderRoutes = Router();
 
-// Create order (Customer-only when authenticated, or Guest when unauthenticated)
-orderRoutes.post('/', optionalAuthenticate, validate(createOrderSchema), orderController.createOrder);
+// Create order (signed-in customer required; guest checkout disabled)
+orderRoutes.post(
+  '/',
+  authenticate,
+  requireCustomer,
+  validate(createOrderSchema),
+  orderController.createOrder
+);
 
 // Guest token-gated routes MUST be registered before /:orderId
 orderRoutes.get('/guest', validate(guestLookupSchema), orderController.getGuestOrder);
