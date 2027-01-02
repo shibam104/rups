@@ -27,7 +27,14 @@ export const routeDefinitions = [
       { path: 'products/:slug', element: <ProductDetailPage /> },
       { path: 'categories', element: <CategoriesPage /> },
       { path: 'brands', element: <BrandsPage /> },
-      { path: 'cart', element: <CartPage /> },
+      {
+        path: 'cart',
+        element: (
+          <ProtectedRoute>
+            <CartPage />
+          </ProtectedRoute>
+        ),
+      },
       {
         path: 'login',
         element: (
@@ -70,7 +77,11 @@ export const routeDefinitions = [
       },
       {
         path: 'checkout',
-        element: <CheckoutPage />,
+        element: (
+          <ProtectedRoute>
+            <CheckoutPage />
+          </ProtectedRoute>
+        ),
       },
       {
         path: 'orders/lookup',
